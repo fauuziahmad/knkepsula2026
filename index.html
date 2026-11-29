@@ -1,0 +1,132 @@
+/**
+ * LAYAR SULA - Google Apps Script (Web App)
+ * Menangani: (1) pencatatan rekap ke Sheet, (2) kirim WA via Fonnte, (3) pelacakan tiket.
+ *
+ * SETUP:
+ * 1. Buka Extensions > Apps Script dari Google Sheet rekap, tempel kode ini.
+ * 2. Project Settings > Script Properties, tambahkan:
+ *      FONNTE_TOKEN = (token akun Fonnte)
+ *      PTSP_WA      = 6285138793464   (nomor tujuan, format 62..., tetap di server)
+ * 3. Deploy > New deployment > Web app: Execute as "Me", Who has access "Anyone".
+ *    Setiap mengubah kode: Deploy > Manage deployments > Edit > Version "New version".
+ * 4. Sheet "Pendaftaran Layanan" dan "Jemput Bola" dibuat otomatis. Petugas mengubah
+ *    kolom Status menjadi "Terverifikasi" agar pemohon melihat status di menu Lacak.
+ */
+
+var SHEETS = ['Pendaftaran Layanan', 'Jemput Bola'];
+var WA_MAX_PER_HOUR = 40;      // batas global pengiriman WA per jam
+var TRACK_MAX_FAILS = 5;       // batas salah PIN per resi
+var TRACK_LOCK_SEC = 300;
+
+function doGet() {
+  return json_({ ok: true, service: 'LAYAR SULA' });
+}
+
+function doPost(e) {
+  try {
+    var body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    if (body.action === 'sendWhatsApp') return json_(sendWhatsApp_(body));
+    if (body.action === 'track') return json_(track_(body));
+    if (body.sheet && body.row) return json_(appendRow_(body));
+    return json_({ ok: false, error: 'Permintaan tidak dikenali' });
+  } catch (err) {
+    return json_({ ok: false, error: 'Kesalahan server' });
+  }
+}
+
+/* ---------- Kirim WhatsApp (nomor tujuan SELALU dari server) ---------- */
+function sendWhatsApp_(b) {
+  var props = PropertiesService.getScriptProperties();
+  var token = props.getProperty('FONNTE_TOKEN');
+  var target = props.getProperty('PTSP_WA');
+  var msg = String(b.message || '');
+  if (!token || !target) return { ok: false, error: 'Konfigurasi server belum lengkap' };
+  if (msg.length < 20 || msg.length > 2000) return { ok: false, error: 'Pesan tidak valid' };
+  if (msg.indexOf('*PENGAJUAN LAYAR SULA*') !== 0 && msg.indexOf('*PENDAFTARAN PELAYANAN KELILING') !== 0) {
+    return { ok: false, error: 'Format pesan tidak dikenali' };
+  }
+  var cache = CacheService.getScriptCache();
+  var n = Number(cache.get('wa_count') || 0);
+  if (n >= WA_MAX_PER_HOUR) return { ok: false, error: 'Terlalu banyak pengiriman, coba lagi nanti' };
+  cache.put('wa_count', String(n + 1), 3600);
+
+  var res = UrlFetchApp.fetch('https://api.fonnte.com/send', {
+    method: 'post',
+    headers: { Authorization: token },
+    payload: { target: target, message: msg, countryCode: '62' },
+    muteHttpExceptions: true
+  });
+  var r = {};
+  try { r = JSON.parse(res.getContentText()); } catch (x) {}
+  return { ok: true, sent: res.getResponseCode() === 200 && r.status === true };
+}
+
+/* ---------- Pelacakan tiket ---------- */
+function track_(b) {
+  var code = String(b.code || '').trim().toUpperCase();
+  var pin = String(b.pin || '').trim();
+  if (!/^LS-\d{4}-\d{4}$/.test(code) || !/^\d{4}$/.test(pin)) return { ok: true, found: false };
+
+  var cache = CacheService.getScriptCache();
+  var failKey = 'fail_' + code;
+  if (Number(cache.get(failKey) || 0) >= TRACK_MAX_FAILS) return { ok: false, error: 'Terlalu banyak percobaan' };
+
+  var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS[0]);
+  if (sh && sh.getLastRow() > 1) {
+    var rows = sh.getRange(2, 1, sh.getLastRow() - 1, 11).getDisplayValues();
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var r = rows[i];
+      if (String(r[2]).toUpperCase() !== code) continue;
+      var phone = String(r[5]).replace(/\D/g, '');
+      if (phone.slice(-4) !== pin) break;
+      cache.remove(failKey);
+      return {
+        ok: true, found: true,
+        verified: String(r[10]).toLowerCase() === 'terverifikasi',
+        ticket: {
+          service: r[3], applicant: r[4], district: r[6], village: r[7],
+          destination: r[7] + ', Kec. ' + r[6], notes: r[8], itemDetail: r[8],
+          submittedAt: r[1], file: r[9] && r[9] !== '-' ? { name: r[9], size: 0 } : null
+        }
+      };
+    }
+  }
+  cache.put(failKey, String(Number(cache.get(failKey) || 0) + 1), TRACK_LOCK_SEC);
+  return { ok: true, found: false };
+}
+
+/* ---------- Catat baris ke Sheet (tanpa duplikat) ---------- */
+function appendRow_(b) {
+  if (SHEETS.indexOf(b.sheet) < 0) return { ok: false, error: 'Sheet tidak diizinkan' };
+  if (!Array.isArray(b.row) || b.row.length > 20) return { ok: false, error: 'Data tidak valid' };
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sh = ss.getSheetByName(b.sheet);
+    if (!sh) {
+      sh = ss.insertSheet(b.sheet);
+      var h = (b.headers || []).map(String);
+      sh.getRange(1, 1, 1, h.length).setValues([h]).setFontWeight('bold');
+      sh.setFrozenRows(1);
+    }
+    var id = String(b.id || '');
+    if (sh.getLastRow() > 1 && id) {
+      var ids = sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues();
+      for (var i = 0; i < ids.length; i++) if (String(ids[i][0]) === id) return { ok: true, duplicate: true };
+    }
+    var row = b.row.map(function (c) {
+      c = String(c == null ? '' : c).slice(0, 1000);
+      return /^[=+\-@]/.test(c) ? "'" + c : c;   // cegah formula injection
+    });
+    var next = sh.getLastRow() + 1;
+    sh.getRange(next, 1, 1, row.length).setNumberFormat('@').setValues([row]);   // teks: nol di depan aman
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function json_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
